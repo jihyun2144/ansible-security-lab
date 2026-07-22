@@ -1,0 +1,45 @@
+---
+# 보안 관리자 계정
+security_admin_user: secadmin
+security_admin_groups:
+  - wheel
+
+security_admin_public_key: >-
+  {{
+    lookup(
+      'ansible.builtin.file',
+      lookup('ansible.builtin.env', 'HOME') + '/.ssh/id_ed25519.pub'
+    )
+  }}
+
+# SSH 및 관리 네트워크
+management_cidr: 192.168.201.0/24
+sshd_port: 22
+
+# 공개 웹 서비스
+web_firewall_services:
+  - http
+  - https
+
+# SSH 보안 정책
+sshd_max_auth_tries: 3
+sshd_login_grace_time: 30
+sshd_client_alive_interval: 300
+sshd_client_alive_count_max: 2
+
+# 커널 보안 설정
+security_sysctl:
+  net.ipv4.conf.all.accept_redirects: "0"
+  net.ipv4.conf.default.accept_redirects: "0"
+  net.ipv4.conf.all.send_redirects: "0"
+  net.ipv4.conf.default.send_redirects: "0"
+  net.ipv4.conf.all.accept_source_route: "0"
+  net.ipv4.conf.default.accept_source_route: "0"
+  net.ipv4.conf.all.rp_filter: "1"
+  net.ipv4.conf.default.rp_filter: "1"
+  net.ipv4.icmp_echo_ignore_broadcasts: "1"
+  net.ipv4.tcp_syncookies: "1"
+  kernel.randomize_va_space: "2"
+  kernel.kptr_restrict: "2"
+  kernel.dmesg_restrict: "1"
+  fs.suid_dumpable: "0"
