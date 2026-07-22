@@ -1,0 +1,12 @@
+---
+- name: SSH 서비스 Reload
+  ansible.builtin.service:
+    name: sshd
+    state: reloaded
+
+- name: Audit 규칙 Reload
+  ansible.builtin.command:
+    argv:
+      - /sbin/augenrules
+      - --load
+  changed_when: true

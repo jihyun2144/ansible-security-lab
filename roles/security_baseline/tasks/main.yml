@@ -1,0 +1,219 @@
+---
+# ---------------------------------------------------------
+# 1. 사전 보안 검증
+# ---------------------------------------------------------
+- name: 지원 운영체제 확인
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.os_family == "RedHat"
+      - ansible_facts.distribution_major_version | int >= 9
+    fail_msg: "이 실습은 RHEL 계열 9 이상을 대상으로 합니다."
+    success_msg: "지원되는 RHEL 계열 시스템입니다."
+
+- name: 관리 네트워크 변수 검증
+  ansible.builtin.assert:
+    that:
+      - management_cidr is defined
+      - management_cidr | length > 0
+      - management_cidr != "0.0.0.0/0"
+      - management_cidr | ansible.utils.ipaddr
+    fail_msg: >-
+      management_cidr가 올바르지 않거나 전체 인터넷을 허용하도록
+      설정되어 있습니다.
+    success_msg: "관리 네트워크 설정이 안전합니다."
+
+- name: 관리자 공개 키 검증
+  ansible.builtin.assert:
+    that:
+      - security_admin_public_key is defined
+      - security_admin_public_key is match('^ssh-(rsa|ed25519|ecdsa)')
+    fail_msg: "유효한 SSH 공개 키를 찾을 수 없습니다."
+
+- name: 관리자 비밀번호 해시 형식 검증
+  ansible.builtin.assert:
+    that:
+      - vault_security_admin_password_hash is defined
+      - >-
+        vault_security_admin_password_hash is
+        match('^\$6\$[^$]{1,16}\$[./0-9A-Za-z]{86}$')
+    fail_msg: >-
+      vault_security_admin_password_hash는 평문이 아니라
+      유효한 SHA-512 crypt 해시여야 합니다.
+  no_log: true
+
+# ---------------------------------------------------------
+# 2. 보안 패키지 설치
+# ---------------------------------------------------------
+- name: 보안 관련 패키지 설치
+  ansible.builtin.dnf:
+    name:
+      - openssh-server
+      - firewalld
+      - audit
+      - policycoreutils
+      - policycoreutils-python-utils
+      - rsyslog
+      - sudo
+    state: present
+
+# ---------------------------------------------------------
+# 3. 보안 관리자 계정
+# ---------------------------------------------------------
+- name: 보안 관리자 계정 생성
+  ansible.builtin.user:
+    name: "{{ security_admin_user }}"
+    groups: "{{ security_admin_groups }}"
+    append: true
+    shell: /bin/bash
+    create_home: true
+    password: "{{ vault_security_admin_password_hash }}"
+    update_password: always
+    state: present
+  no_log: true
+  diff: false
+
+- name: 보안 관리자 SSH 공개 키 등록
+  ansible.posix.authorized_key:
+    user: "{{ security_admin_user }}"
+    key: "{{ security_admin_public_key }}"
+    state: present
+    exclusive: true
+    manage_dir: true
+
+- name: 보안 관리자 sudo 정책 구성
+  ansible.builtin.copy:
+    dest: "/etc/sudoers.d/{{ security_admin_user }}"
+    content: |
+      {{ security_admin_user }} ALL=(ALL) ALL
+    owner: root
+    group: root
+    mode: "0440"
+    validate: "/usr/sbin/visudo -cf %s"
+
+# ---------------------------------------------------------
+# 4. Firewalld 보안 설정
+# ---------------------------------------------------------
+- name: Firewalld 실행 및 부팅 시 활성화
+  ansible.builtin.service:
+    name: firewalld
+    state: started
+    enabled: true
+
+- name: 관리 네트워크의 SSH 접근 허용
+  ansible.posix.firewalld:
+    zone: public
+    rich_rule: >-
+      rule family="ipv4"
+      source address="{{ management_cidr }}"
+      port port="{{ sshd_port }}" protocol="tcp"
+      accept
+    permanent: true
+    immediate: true
+    state: enabled
+
+- name: 전체 네트워크 대상 SSH 서비스 허용 제거
+  ansible.posix.firewalld:
+    zone: public
+    service: ssh
+    permanent: true
+    immediate: true
+    state: disabled
+
+- name: Web 서버에 HTTP 및 HTTPS 허용
+  ansible.posix.firewalld:
+    zone: public
+    service: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ web_firewall_services }}"
+  when: inventory_hostname in groups.get('web_servers', [])
+
+- name: DB 서버에서 HTTP 및 HTTPS 공개 허용 제거
+  ansible.posix.firewalld:
+    zone: public
+    service: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: disabled
+  loop: "{{ web_firewall_services }}"
+  when: inventory_hostname in groups.get('db_servers', [])
+
+# ---------------------------------------------------------
+# 5. SELinux 보안 설정
+# ---------------------------------------------------------
+- name: SELinux Enforcing 설정
+  ansible.posix.selinux:
+    policy: targeted
+    state: enforcing
+  register: selinux_result
+
+- name: SELinux 재부팅 필요 여부 표시
+  ansible.builtin.debug:
+    msg: "SELinux 변경 적용을 위해 재부팅이 필요합니다."
+  when: selinux_result.reboot_required | default(false)
+
+# ---------------------------------------------------------
+# 6. 커널 보안 설정
+# ---------------------------------------------------------
+- name: 커널 네트워크 및 메모리 보안 설정
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    sysctl_file: /etc/sysctl.d/99-security.conf
+    reload: true
+  loop: "{{ security_sysctl | dict2items }}"
+
+# ---------------------------------------------------------
+# 7. SSH 보안 설정
+# ---------------------------------------------------------
+- name: SSH 보안 설정 배포
+  ansible.builtin.template:
+    src: 99-security-hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/00-security-hardening.conf
+    owner: root
+    group: root
+    mode: "0600"
+    backup: true
+  notify: SSH 서비스 Reload
+
+- name: 기존 후순위 SSH 보안 설정 파일 제거
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d/99-security-hardening.conf
+    state: absent
+  notify: SSH 서비스 Reload
+
+- name: SSH 설정 문법 검증
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/sshd
+      - -t
+  changed_when: false
+
+# ---------------------------------------------------------
+# 8. Audit 설정
+# ---------------------------------------------------------
+- name: Auditd 실행 및 부팅 시 활성화
+  ansible.builtin.service:
+    name: auditd
+    state: started
+    enabled: true
+
+- name: 보안 감사 규칙 배포
+  ansible.builtin.template:
+    src: 99-security-audit.rules.j2
+    dest: /etc/audit/rules.d/99-security-audit.rules
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Audit 규칙 Reload
+
+# ---------------------------------------------------------
+# 9. 보안 업데이트
+# ---------------------------------------------------------
+- name: 보안 관련 업데이트 적용
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+    security: true

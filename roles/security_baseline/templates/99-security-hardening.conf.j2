@@ -1,0 +1,22 @@
+# Ansible managed: SSH security baseline
+
+Port {{ sshd_port }}
+
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+
+MaxAuthTries {{ sshd_max_auth_tries }}
+LoginGraceTime {{ sshd_login_grace_time }}
+
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+
+ClientAliveInterval {{ sshd_client_alive_interval }}
+ClientAliveCountMax {{ sshd_client_alive_count_max }}
+
+UsePAM yes
+LogLevel VERBOSE

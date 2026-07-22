@@ -1,0 +1,198 @@
+---
+- name: 보안 기준선 검증
+  hosts: security_targets
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: SELinux 상태 확인
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/getenforce
+      register: selinux_status
+      changed_when: false
+
+    - name: SSH 실제 적용 설정 확인
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sshd
+          - -T
+      register: sshd_effective
+      changed_when: false
+
+    - name: Firewalld Rich Rule 확인
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/firewall-cmd
+          - --zone=public
+          - --list-rich-rules
+      register: firewall_rich_rules
+      changed_when: false
+
+    - name: Firewalld 영구 Rich Rule 확인
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/firewall-cmd
+          - --permanent
+          - --zone=public
+          - --list-rich-rules
+      register: permanent_firewall_rich_rules
+      changed_when: false
+
+    - name: 전체 네트워크 대상 SSH 서비스 허용 여부 확인
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/firewall-cmd
+          - --zone=public
+          - --query-service=ssh
+      register: public_ssh_service
+      changed_when: false
+      failed_when: false
+
+    - name: 영구 설정의 전체 네트워크 대상 SSH 서비스 허용 여부 확인
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/firewall-cmd
+          - --permanent
+          - --zone=public
+          - --query-service=ssh
+      register: permanent_public_ssh_service
+      changed_when: false
+      failed_when: false
+
+    - name: Firewalld 공개 서비스 확인
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/firewall-cmd
+          - --zone=public
+          - --list-services
+      register: firewall_services
+      changed_when: false
+
+    - name: Firewalld 영구 공개 서비스 확인
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/firewall-cmd
+          - --permanent
+          - --zone=public
+          - --list-services
+      register: permanent_firewall_services
+      changed_when: false
+
+    - name: 커널 보안 설정 확인
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sysctl
+          - -n
+          - "{{ item.key }}"
+      loop: "{{ security_sysctl | dict2items }}"
+      register: sysctl_results
+      changed_when: false
+
+    - name: Audit 규칙 확인
+      ansible.builtin.command:
+        argv:
+          - /sbin/auditctl
+          - -l
+      register: audit_rules
+      changed_when: false
+
+    - name: SELinux 검증
+      ansible.builtin.assert:
+        that:
+          - selinux_status.stdout | trim == "Enforcing"
+        fail_msg: "SELinux가 Enforcing 상태가 아닙니다."
+        success_msg: "SELinux Enforcing 검증 성공"
+
+    - name: SSH 보안 정책 검증
+      ansible.builtin.assert:
+        that:
+          - "('port ' ~ (sshd_port | string)) in sshd_effective.stdout"
+          - "'permitrootlogin no' in sshd_effective.stdout"
+          - "'pubkeyauthentication yes' in sshd_effective.stdout"
+          - "'passwordauthentication no' in sshd_effective.stdout"
+          - "'kbdinteractiveauthentication no' in sshd_effective.stdout"
+          - "'permitemptypasswords no' in sshd_effective.stdout"
+          - >-
+            ('maxauthtries ' ~ (sshd_max_auth_tries | string))
+            in sshd_effective.stdout
+          - >-
+            ('logingracetime ' ~ (sshd_login_grace_time | string))
+            in sshd_effective.stdout
+          - "'x11forwarding no' in sshd_effective.stdout"
+          - "'allowagentforwarding no' in sshd_effective.stdout"
+          - "'allowtcpforwarding no' in sshd_effective.stdout"
+          - >-
+            ('clientaliveinterval ' ~
+            (sshd_client_alive_interval | string))
+            in sshd_effective.stdout
+          - >-
+            ('clientalivecountmax ' ~
+            (sshd_client_alive_count_max | string))
+            in sshd_effective.stdout
+        fail_msg: "SSH 보안 설정이 기준선과 일치하지 않습니다."
+        success_msg: "SSH 보안 기준선 검증 성공"
+
+    - name: 관리 네트워크 SSH Rule 검증
+      ansible.builtin.assert:
+        that:
+          - management_cidr in firewall_rich_rules.stdout
+          - sshd_port | string in firewall_rich_rules.stdout
+          - management_cidr in permanent_firewall_rich_rules.stdout
+          - sshd_port | string in permanent_firewall_rich_rules.stdout
+        fail_msg: "관리 네트워크 SSH 허용 규칙을 찾을 수 없습니다."
+        success_msg: "관리 네트워크 SSH Rule 검증 성공"
+
+    - name: 전체 공개 SSH 서비스 차단 검증
+      ansible.builtin.assert:
+        that:
+          - public_ssh_service.rc != 0
+          - permanent_public_ssh_service.rc != 0
+        fail_msg: "public zone에 일반 SSH 서비스가 허용되어 있습니다."
+        success_msg: "전체 공개 SSH 서비스 차단 검증 성공"
+
+    - name: Web 서버 공개 서비스 검증
+      ansible.builtin.assert:
+        that:
+          - item in firewall_services.stdout.split()
+          - item in permanent_firewall_services.stdout.split()
+        fail_msg: "Web 서버에 {{ item }} 서비스가 허용되어 있지 않습니다."
+        success_msg: "Web 서버 {{ item }} 서비스 허용 검증 성공"
+      loop: "{{ web_firewall_services }}"
+      when: inventory_hostname in groups.get('web_servers', [])
+
+    - name: DB 서버 공개 Web 서비스 차단 검증
+      ansible.builtin.assert:
+        that:
+          - item not in firewall_services.stdout.split()
+          - item not in permanent_firewall_services.stdout.split()
+        fail_msg: "DB 서버에 {{ item }} 서비스가 공개되어 있습니다."
+        success_msg: "DB 서버 {{ item }} 서비스 차단 검증 성공"
+      loop: "{{ web_firewall_services }}"
+      when: inventory_hostname in groups.get('db_servers', [])
+
+    - name: 각 커널 보안 설정 검증
+      ansible.builtin.assert:
+        that:
+          - item.stdout | trim == item.item.value | string
+        fail_msg: >-
+          {{ item.item.key }} 설정 불일치:
+          현재={{ item.stdout | trim }},
+          기준={{ item.item.value }}
+        success_msg: "{{ item.item.key }} 검증 성공"
+      loop: "{{ sysctl_results.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+
+    - name: SSH Audit 규칙 검증
+      ansible.builtin.assert:
+        that:
+          - "'sshd_config' in audit_rules.stdout"
+          - "'identity' in audit_rules.stdout"
+          - "'privileged' in audit_rules.stdout"
+          - "'network_config' in audit_rules.stdout"
+          - "'kernel_config' in audit_rules.stdout"
+          - "'login_failure' in audit_rules.stdout"
+          - "'-k login' in audit_rules.stdout"
+        fail_msg: "필수 Audit 규칙이 적용되지 않았습니다."
+        success_msg: "Audit 규칙 검증 성공"

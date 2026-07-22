@@ -1,0 +1,17 @@
+---
+- name: RHEL 서버 보안 기준선 적용
+  hosts: security_targets
+  become: true
+  gather_facts: true
+
+  # 한 번에 한 서버씩 적용하여 전체 장애 방지
+  serial: 1
+
+  # 한 서버에서 중요한 오류가 발생하면 전체 실행 중단
+  any_errors_fatal: true
+
+  vars_files:
+    - group_vars/security_targets/vault.yml
+
+  roles:
+    - role: security_baseline
